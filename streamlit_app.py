@@ -46,8 +46,11 @@ DEFAULT_CONFIDENCE = 0.25
 IOU_THRESHOLD = 0.45
 
 MAX_DETECTIONS = 60
+
 VOICE_COOLDOWN = 5
 STABILITY_REQUIRED = 2
+
+MIN_BOX_AREA_RATIO = 0.003
 
 MAX_SPEECH_QUEUE = 100
 
@@ -138,7 +141,7 @@ st.markdown(
         border-radius: 12px;
         padding: 18px;
         color: white;
-        font-size: 18px;
+        font-size: 19px;
     }
 
     [data-testid="stMetric"] {
@@ -212,7 +215,7 @@ st.markdown(
     <div class="vg-header">
         <div class="vg-title">👁️ VisionGuide AI</div>
         <div class="vg-subtitle">
-            Real-time AI object detection and voice assistance
+            Real-time AI object detection and nearest-object voice assistance
         </div>
     </div>
     """,
@@ -247,12 +250,12 @@ show_boxes = st.sidebar.toggle(
 st.sidebar.markdown("---")
 
 st.sidebar.write("Image size: 576 × 576")
-st.sidebar.write("Repeat interval: 5 seconds")
-st.sidebar.write("Inference device: CPU")
+st.sidebar.write("Announcement interval: 5 seconds")
+st.sidebar.write("Nearest object: Bounding-box estimate")
 
 st.sidebar.caption(
-    "Lower confidence can increase detections "
-    "but may also increase false positives."
+    "Lower confidence may detect more objects "
+    "but can also increase false detections."
 )
 
 
@@ -262,7 +265,6 @@ st.sidebar.caption(
 
 @st.cache_resource
 def load_model(path):
-
     return YOLO(path)
 
 
@@ -299,7 +301,7 @@ if isinstance(class_names, list):
 
 
 # ============================================================
-# HELPERS
+# HELPER FUNCTIONS
 # ============================================================
 
 def is_silent(name):
@@ -321,18 +323,57 @@ def get_position(x1, x2, width):
     if center < width / 3:
         return "left"
 
-    elif center > width * 2 / 3:
+    if center > width * 2 / 3:
         return "right"
 
     return "centre"
 
 
+def find_nearest_object(
+    detections,
+    frame_width,
+    frame_height
+):
+
+    frame_area = frame_width * frame_height
+
+    candidates = []
+
+    for item in detections:
+
+        if is_silent(item["name"]):
+            continue
+
+        x1, y1, x2, y2 = item["box"]
+
+        box_width = max(0, x2 - x1)
+        box_height = max(0, y2 - y1)
+
+        box_area = box_width * box_height
+
+        area_ratio = box_area / frame_area
+
+        if area_ratio < MIN_BOX_AREA_RATIO:
+            continue
+
+        candidate = dict(item)
+
+        candidate["area_ratio"] = area_ratio
+
+        candidates.append(candidate)
+
+    if not candidates:
+        return None
+
+    return max(
+        candidates,
+        key=lambda item: item["area_ratio"]
+    )
+
+
 # ============================================================
 # PERSISTENT BROWSER SPEECH ENGINE
 # ============================================================
-
-# This is mounted outside the one-second dashboard fragment.
-# The queue and speech state remain on the browser page.
 
 st.html(
     """
@@ -381,6 +422,7 @@ st.html(
 
         window.__vgSpeechUnlocked = false;
         window.__vgSpeechActive = false;
+
 
         window.__vgEnqueueSpeech = function(items) {
 
@@ -533,7 +575,11 @@ class VisionGuideProcessor:
 
         self.latest_detections = []
 
-        self.last_announcement = "Waiting for objects..."
+        self.nearest_object = None
+
+        self.last_announcement = (
+            "Waiting for objects..."
+        )
 
         self.speech_queue = deque(
             maxlen=MAX_SPEECH_QUEUE
@@ -551,6 +597,10 @@ class VisionGuideProcessor:
 
         self.running = True
 
+        self.last_nearest_key = None
+
+        self.nearest_stable_count = 0
+
         self.worker = threading.Thread(
             target=self.detection_worker,
             daemon=True
@@ -560,7 +610,7 @@ class VisionGuideProcessor:
 
 
     # --------------------------------------------------------
-    # CAMERA FRAME
+    # RECEIVE CAMERA FRAME
     # --------------------------------------------------------
 
     def recv(self, frame):
@@ -660,11 +710,10 @@ class VisionGuideProcessor:
 
                 detections = []
 
-                current_time = time.monotonic()
-
-                detected_keys = set()
-
                 frame_width = frame.shape[1]
+                frame_height = frame.shape[0]
+
+                current_time = time.monotonic()
 
                 if result.boxes is not None:
 
@@ -714,31 +763,40 @@ class VisionGuideProcessor:
 
                         })
 
-                        if is_silent(name):
 
-                            continue
+                # FIND THE NEAREST ELIGIBLE OBJECT
 
-                        key = (
-                            class_id,
-                            position
-                        )
+                nearest = find_nearest_object(
+                    detections,
+                    frame_width,
+                    frame_height
+                )
 
-                        detected_keys.add(key)
+                if nearest is not None:
 
-                        history = self.stability.setdefault(
-                            key,
-                            deque(maxlen=4)
-                        )
+                    nearest_key = (
+                        nearest["class_id"],
+                        nearest["position"]
+                    )
 
-                        history.append(True)
+                    if nearest_key == self.last_nearest_key:
 
-                        if sum(history) < STABILITY_REQUIRED:
+                        self.nearest_stable_count += 1
 
-                            continue
+                    else:
+
+                        self.last_nearest_key = nearest_key
+
+                        self.nearest_stable_count = 1
+
+                    if (
+                        self.nearest_stable_count
+                        >= STABILITY_REQUIRED
+                    ):
 
                         last_spoken = (
                             self.announcement_times.get(
-                                key,
+                                nearest_key,
                                 0
                             )
                         )
@@ -749,8 +807,9 @@ class VisionGuideProcessor:
                         ):
 
                             message = (
-                                f"{name} detected "
-                                f"on your {position}"
+                                f"Nearest object is "
+                                f"{nearest['name']} "
+                                f"on your {nearest['position']}"
                             )
 
                             speech_item = {
@@ -769,21 +828,24 @@ class VisionGuideProcessor:
 
                                 self.last_announcement = message
 
-                            self.announcement_times[key] = (
-                                current_time
-                            )
+                            self.announcement_times[
+                                nearest_key
+                            ] = current_time
 
-                # Reset stability for missing objects.
+                else:
 
-                for key in list(self.stability.keys()):
+                    self.last_nearest_key = None
 
-                    if key not in detected_keys:
+                    self.nearest_stable_count = 0
 
-                        self.stability[key].append(False)
+
+                # SAVE DETECTION RESULTS
 
                 with self.lock:
 
                     self.latest_detections = detections
+
+                    self.nearest_object = nearest
 
                     self.last_inference_time = (
                         inference_time
@@ -792,6 +854,7 @@ class VisionGuideProcessor:
                     self.last_update = current_time
 
                     self.error = None
+
 
             except Exception as error:
 
@@ -806,12 +869,18 @@ class VisionGuideProcessor:
     # SNAPSHOT
     # --------------------------------------------------------
 
-    def snapshot(self, drain_speech=True):
+    def snapshot(self):
 
         with self.lock:
 
             detections = list(
                 self.latest_detections
+            )
+
+            nearest = (
+                dict(self.nearest_object)
+                if self.nearest_object
+                else None
             )
 
             announcement = (
@@ -822,9 +891,7 @@ class VisionGuideProcessor:
                 self.speech_queue
             )
 
-            if drain_speech:
-
-                self.speech_queue.clear()
+            self.speech_queue.clear()
 
             inference_time = (
                 self.last_inference_time
@@ -832,11 +899,11 @@ class VisionGuideProcessor:
 
             error = self.error
 
-            last_update = self.last_update
-
         return {
 
             "detections": detections,
+
+            "nearest": nearest,
 
             "announcement": announcement,
 
@@ -844,9 +911,7 @@ class VisionGuideProcessor:
 
             "inference_time": inference_time,
 
-            "error": error,
-
-            "last_update": last_update
+            "error": error
 
         }
 
@@ -898,16 +963,15 @@ if ctx.video_processor:
 
         processor = ctx.video_processor
 
-        data = processor.snapshot(
-            drain_speech=voice_enabled
-        )
+        data = processor.snapshot()
 
         detections = data["detections"]
 
+        nearest = data["nearest"]
+
         speech_items = data["speech_items"]
 
-        # Send each new announcement to the persistent
-        # browser speech engine.
+        # SEND SPEECH TO PERSISTENT BROWSER QUEUE
 
         if voice_enabled and speech_items:
 
@@ -969,10 +1033,59 @@ if ctx.video_processor:
 
         st.markdown("---")
 
-        # LATEST ANNOUNCEMENT
+        # NEAREST OBJECT
 
         st.markdown(
-            "### 🔊 Latest announcement"
+            "### 🎯 Nearest detected object"
+        )
+
+        if nearest:
+
+            nearest_name = html.escape(
+                nearest["name"]
+            )
+
+            nearest_position = nearest["position"]
+
+            nearest_confidence = (
+                nearest["confidence"]
+            )
+
+            nearest_area = (
+                nearest["area_ratio"] * 100
+            )
+
+            st.markdown(
+                f"""
+                <div class="vg-announcement">
+
+                    <h3>{nearest_name}</h3>
+
+                    Position: {nearest_position}
+
+                    <br>
+
+                    Confidence: {nearest_confidence:.0%}
+
+                    <br>
+
+                    Relative image area: {nearest_area:.1f}%
+
+                </div>
+                """,
+                unsafe_allow_html=True
+            )
+
+        else:
+
+            st.info(
+                "No eligible nearest object detected."
+            )
+
+        # LATEST VOICE ANNOUNCEMENT
+
+        st.markdown(
+            "### 🔊 Latest voice announcement"
         )
 
         announcement = html.escape(
@@ -981,17 +1094,17 @@ if ctx.video_processor:
 
         st.markdown(
             f"""
-            <div class="vg-announcement">
+            <div class="vg-object">
                 {announcement}
             </div>
             """,
             unsafe_allow_html=True
         )
 
-        # DETECTIONS
+        # ALL DETECTIONS
 
         st.markdown(
-            "### 🎯 Detected objects"
+            "### 📦 All detected objects"
         )
 
         if detections:
@@ -1041,7 +1154,7 @@ else:
 
 
 # ============================================================
-# MODEL CLASSES
+# TRAINED MODEL CLASSES
 # ============================================================
 
 with st.expander(
@@ -1049,7 +1162,7 @@ with st.expander(
 ):
 
     st.caption(
-        "These classes are loaded directly from weights.pt."
+        "Classes loaded directly from weights.pt."
     )
 
     columns = st.columns(3)
@@ -1088,10 +1201,13 @@ st.markdown(
 
         <br><br>
 
-        This app does not measure object distance
-        or guarantee obstacle detection.
-        Do not use it as a replacement for
-        mobility aids or human assistance.
+        Nearest-object selection uses apparent bounding-box size,
+        not measured physical distance.
+
+        <br>
+
+        Do not use this app as a replacement for mobility aids
+        or human assistance.
 
     </div>
     """,
