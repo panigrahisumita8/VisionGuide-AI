@@ -3,8 +3,8 @@ import os
 import json
 import time
 import uuid
-import threading
 import html
+import threading
 from collections import deque
 
 import av
@@ -33,7 +33,7 @@ st.set_page_config(
 
 
 # ============================================================
-# CONFIGURATION
+# SETTINGS
 # ============================================================
 
 MODEL_PATH = os.getenv(
@@ -42,16 +42,16 @@ MODEL_PATH = os.getenv(
 )
 
 IMAGE_SIZE = 576
-
 DEFAULT_CONFIDENCE = 0.25
-
-MAX_DETECTIONS = 60
-
 IOU_THRESHOLD = 0.45
 
+MAX_DETECTIONS = 60
 VOICE_COOLDOWN = 5
+STABILITY_REQUIRED = 2
 
-MAX_SPEECH_QUEUE = 20
+MAX_SPEECH_QUEUE = 100
+
+FIREBASE_ID = "G-XSHL6SPZ9G"
 
 SILENT_CLASSES = {
     "bottle",
@@ -68,11 +68,9 @@ SILENT_CLASSES = {
     "phone"
 }
 
-FIREBASE_ID = "G-XSHL6SPZ9G"
-
 
 # ============================================================
-# DARK THEME
+# THEME
 # ============================================================
 
 st.markdown(
@@ -94,6 +92,12 @@ st.markdown(
 
     h1, h2, h3, h4 {
         color: #f8fafc !important;
+    }
+
+    [data-testid="stMarkdownContainer"] p,
+    [data-testid="stMarkdownContainer"] span,
+    label {
+        color: #e5e7eb;
     }
 
     .vg-header {
@@ -133,7 +137,7 @@ st.markdown(
         border: 1px solid #2563eb;
         border-radius: 12px;
         padding: 18px;
-        color: #ffffff;
+        color: white;
         font-size: 18px;
     }
 
@@ -165,7 +169,7 @@ st.markdown(
 st.html(
     f"""
     <script>
-    (function() {{
+    (() => {{
 
         if (window.__vgAnalyticsLoaded) return;
 
@@ -242,15 +246,13 @@ show_boxes = st.sidebar.toggle(
 
 st.sidebar.markdown("---")
 
-st.sidebar.write("**Image size:** 576 × 576")
-
-st.sidebar.write("**Repeat interval:** 5 seconds")
-
-st.sidebar.write("**Inference:** CPU")
+st.sidebar.write("Image size: 576 × 576")
+st.sidebar.write("Repeat interval: 5 seconds")
+st.sidebar.write("Inference device: CPU")
 
 st.sidebar.caption(
-    "Lower confidence may detect more objects "
-    "but can also increase false detections."
+    "Lower confidence can increase detections "
+    "but may also increase false positives."
 )
 
 
@@ -260,13 +262,15 @@ st.sidebar.caption(
 
 @st.cache_resource
 def load_model(path):
+
     return YOLO(path)
 
 
 if not os.path.exists(MODEL_PATH):
 
     st.error(
-        f"Model not found: {MODEL_PATH}"
+        f"Model not found: {MODEL_PATH}. "
+        "Upload weights.pt to your GitHub repository."
     )
 
     st.stop()
@@ -317,14 +321,200 @@ def get_position(x1, x2, width):
     if center < width / 3:
         return "left"
 
-    if center > width * 2 / 3:
+    elif center > width * 2 / 3:
         return "right"
 
     return "centre"
 
 
 # ============================================================
-# DETECTION PROCESSOR
+# PERSISTENT BROWSER SPEECH ENGINE
+# ============================================================
+
+# This is mounted outside the one-second dashboard fragment.
+# The queue and speech state remain on the browser page.
+
+st.html(
+    """
+    <div style="
+        background:#111827;
+        border:1px solid #334155;
+        padding:14px;
+        border-radius:12px;
+        margin-bottom:15px;
+    ">
+
+        <button
+            id="vg-enable-voice"
+            style="
+                background:#2563eb;
+                color:white;
+                border:0;
+                padding:11px 18px;
+                border-radius:8px;
+                cursor:pointer;
+                font-weight:bold;
+            ">
+            🔊 Enable Voice Announcements
+        </button>
+
+        <span
+            id="vg-voice-status"
+            style="
+                color:#cbd5e1;
+                margin-left:12px;
+            ">
+            Voice not enabled
+        </span>
+
+    </div>
+
+    <script>
+    (() => {
+
+        if (window.__vgSpeechInitialized) return;
+
+        window.__vgSpeechInitialized = true;
+
+        window.__vgSpeechQueue = [];
+        window.__vgSpeechIds = new Set();
+
+        window.__vgSpeechUnlocked = false;
+        window.__vgSpeechActive = false;
+
+        window.__vgEnqueueSpeech = function(items) {
+
+            if (!Array.isArray(items)) return;
+
+            items.forEach(item => {
+
+                if (!item || !item.id || !item.message) return;
+
+                if (window.__vgSpeechIds.has(item.id)) return;
+
+                window.__vgSpeechIds.add(item.id);
+
+                window.__vgSpeechQueue.push(item);
+
+            });
+
+            processQueue();
+        };
+
+
+        function processQueue() {
+
+            if (!window.__vgSpeechUnlocked) return;
+
+            if (window.__vgSpeechActive) return;
+
+            if (!window.speechSynthesis) return;
+
+            if (window.__vgSpeechQueue.length === 0) return;
+
+            const item = window.__vgSpeechQueue.shift();
+
+            window.__vgSpeechActive = true;
+
+            const utterance =
+                new SpeechSynthesisUtterance(item.message);
+
+            utterance.lang = "en-US";
+            utterance.rate = 1.0;
+            utterance.pitch = 1.0;
+            utterance.volume = 1.0;
+
+            let finished = false;
+
+            function finish() {
+
+                if (finished) return;
+
+                finished = true;
+
+                window.__vgSpeechActive = false;
+
+                setTimeout(processQueue, 300);
+            }
+
+            utterance.onend = finish;
+
+            utterance.onerror = finish;
+
+            window.speechSynthesis.resume();
+
+            window.speechSynthesis.speak(utterance);
+
+            setTimeout(() => {
+
+                if (!finished) {
+
+                    window.speechSynthesis.cancel();
+
+                    finish();
+                }
+
+            }, 20000);
+        }
+
+
+        document.addEventListener("click", function(event) {
+
+            const button = event.target.closest(
+                "#vg-enable-voice"
+            );
+
+            if (!button) return;
+
+            const status = document.getElementById(
+                "vg-voice-status"
+            );
+
+            if (!window.speechSynthesis) {
+
+                status.textContent =
+                    "Speech is not supported by this browser.";
+
+                return;
+            }
+
+            window.__vgSpeechUnlocked = true;
+
+            const test = new SpeechSynthesisUtterance(
+                "VisionGuide voice enabled"
+            );
+
+            test.lang = "en-US";
+
+            test.onend = () => {
+
+                status.textContent =
+                    "Voice announcements active";
+
+                processQueue();
+            };
+
+            test.onerror = () => {
+
+                status.textContent =
+                    "Browser speech error. Check audio settings.";
+            };
+
+            window.speechSynthesis.cancel();
+
+            window.speechSynthesis.speak(test);
+
+        });
+
+    })();
+    </script>
+    """,
+    unsafe_allow_javascript=True
+)
+
+
+# ============================================================
+# VISIONGUIDE PROCESSOR
 # ============================================================
 
 class VisionGuideProcessor:
@@ -339,23 +529,19 @@ class VisionGuideProcessor:
 
         self.lock = threading.Lock()
 
-        self.inference_lock = threading.Lock()
-
         self.latest_frame = None
 
         self.latest_detections = []
 
-        self.last_announcement = (
-            "Waiting for objects..."
-        )
+        self.last_announcement = "Waiting for objects..."
 
         self.speech_queue = deque(
             maxlen=MAX_SPEECH_QUEUE
         )
 
-        self.last_spoken = {}
+        self.announcement_times = {}
 
-        self.last_seen = {}
+        self.stability = {}
 
         self.last_inference_time = 0
 
@@ -371,6 +557,7 @@ class VisionGuideProcessor:
         )
 
         self.worker.start()
+
 
     # --------------------------------------------------------
     # CAMERA FRAME
@@ -412,10 +599,7 @@ class VisionGuideProcessor:
                 cv2.putText(
                     image,
                     label,
-                    (
-                        x1,
-                        max(20, y1 - 8)
-                    ),
+                    (x1, max(20, y1 - 8)),
                     cv2.FONT_HERSHEY_SIMPLEX,
                     0.55,
                     (0, 255, 0),
@@ -426,6 +610,7 @@ class VisionGuideProcessor:
             image,
             format="bgr24"
         )
+
 
     # --------------------------------------------------------
     # DETECTION WORKER
@@ -439,9 +624,15 @@ class VisionGuideProcessor:
 
                 with self.lock:
 
-                    frame = self.latest_frame
+                    if self.latest_frame is None:
 
-                    self.latest_frame = None
+                        frame = None
+
+                    else:
+
+                        frame = self.latest_frame.copy()
+
+                        self.latest_frame = None
 
                 if frame is None:
 
@@ -451,17 +642,15 @@ class VisionGuideProcessor:
 
                 start = time.perf_counter()
 
-                with self.inference_lock:
-
-                    results = self.model.predict(
-                        source=frame,
-                        imgsz=IMAGE_SIZE,
-                        conf=self.confidence,
-                        iou=IOU_THRESHOLD,
-                        max_det=MAX_DETECTIONS,
-                        verbose=False,
-                        device="cpu"
-                    )
+                results = self.model.predict(
+                    source=frame,
+                    imgsz=IMAGE_SIZE,
+                    conf=self.confidence,
+                    iou=IOU_THRESHOLD,
+                    max_det=MAX_DETECTIONS,
+                    verbose=False,
+                    device="cpu"
+                )
 
                 inference_time = (
                     time.perf_counter() - start
@@ -469,11 +658,11 @@ class VisionGuideProcessor:
 
                 result = results[0]
 
-                now = time.monotonic()
-
                 detections = []
 
-                current_keys = set()
+                current_time = time.monotonic()
+
+                detected_keys = set()
 
                 frame_width = frame.shape[1]
 
@@ -497,9 +686,7 @@ class VisionGuideProcessor:
                         )
 
                         x1, y1, x2, y2 = (
-                            box.xyxy[0]
-                            .cpu()
-                            .tolist()
+                            box.xyxy[0].tolist()
                         )
 
                         position = get_position(
@@ -508,22 +695,27 @@ class VisionGuideProcessor:
                             frame_width
                         )
 
-                        item = {
+                        detections.append({
+
                             "class_id": class_id,
+
                             "name": name,
+
                             "confidence": score,
+
                             "position": position,
+
                             "box": (
                                 int(x1),
                                 int(y1),
                                 int(x2),
                                 int(y2)
                             )
-                        }
 
-                        detections.append(item)
+                        })
 
                         if is_silent(name):
+
                             continue
 
                         key = (
@@ -531,16 +723,30 @@ class VisionGuideProcessor:
                             position
                         )
 
-                        current_keys.add(key)
+                        detected_keys.add(key)
 
-                        last_time = (
-                            self.last_spoken.get(
+                        history = self.stability.setdefault(
+                            key,
+                            deque(maxlen=4)
+                        )
+
+                        history.append(True)
+
+                        if sum(history) < STABILITY_REQUIRED:
+
+                            continue
+
+                        last_spoken = (
+                            self.announcement_times.get(
                                 key,
                                 0
                             )
                         )
 
-                        if now - last_time >= VOICE_COOLDOWN:
+                        if (
+                            current_time - last_spoken
+                            >= VOICE_COOLDOWN
+                        ):
 
                             message = (
                                 f"{name} detected "
@@ -548,8 +754,11 @@ class VisionGuideProcessor:
                             )
 
                             speech_item = {
+
                                 "id": str(uuid.uuid4()),
+
                                 "message": message
+
                             }
 
                             with self.lock:
@@ -558,28 +767,19 @@ class VisionGuideProcessor:
                                     speech_item
                                 )
 
-                                self.last_announcement = (
-                                    message
-                                )
+                                self.last_announcement = message
 
-                            self.last_spoken[key] = now
+                            self.announcement_times[key] = (
+                                current_time
+                            )
 
-                        self.last_seen[key] = now
+                # Reset stability for missing objects.
 
-                # Remove old tracking entries.
-                for key in list(self.last_seen):
+                for key in list(self.stability.keys()):
 
-                    if now - self.last_seen[key] > 15:
+                    if key not in detected_keys:
 
-                        self.last_seen.pop(
-                            key,
-                            None
-                        )
-
-                        self.last_spoken.pop(
-                            key,
-                            None
-                        )
+                        self.stability[key].append(False)
 
                 with self.lock:
 
@@ -589,7 +789,7 @@ class VisionGuideProcessor:
                         inference_time
                     )
 
-                    self.last_update = now
+                    self.last_update = current_time
 
                     self.error = None
 
@@ -601,135 +801,54 @@ class VisionGuideProcessor:
 
                 time.sleep(0.3)
 
+
     # --------------------------------------------------------
-    # DASHBOARD SNAPSHOT
+    # SNAPSHOT
     # --------------------------------------------------------
 
-    def snapshot(self):
+    def snapshot(self, drain_speech=True):
 
         with self.lock:
 
-            data = {
-                "detections": list(
-                    self.latest_detections
-                ),
-                "announcement": (
-                    self.last_announcement
-                ),
-                "inference_time": (
-                    self.last_inference_time
-                ),
-                "last_update": (
-                    self.last_update
-                ),
-                "error": self.error,
-                "speech_items": list(
-                    self.speech_queue
-                )
-            }
+            detections = list(
+                self.latest_detections
+            )
 
-            self.speech_queue.clear()
+            announcement = (
+                self.last_announcement
+            )
 
-        return data
+            speech_items = list(
+                self.speech_queue
+            )
 
+            if drain_speech:
 
-# ============================================================
-# PERSISTENT SPEECH COMPONENT
-# ============================================================
+                self.speech_queue.clear()
 
-# The browser component stays mounted.
-# Python sends speech messages through a small local HTTP
-# endpoint exposed by Streamlit's component iframe.
+            inference_time = (
+                self.last_inference_time
+            )
 
-def speech_component(items, enabled=True):
+            error = self.error
 
-    payload = json.dumps(items)
+            last_update = self.last_update
 
-    enabled_js = (
-        "true" if enabled else "false"
-    )
+        return {
 
-    components.html(
-        f"""
-        <div style="font-family:sans-serif;color:#cbd5e1">
-            Voice assistant active
-        </div>
+            "detections": detections,
 
-        <script>
-        const incoming = {payload};
-        const enabled = {enabled_js};
+            "announcement": announcement,
 
-        const synth = window.speechSynthesis;
+            "speech_items": speech_items,
 
-        if (!window.vgQueue) {{
-            window.vgQueue = [];
-        }}
+            "inference_time": inference_time,
 
-        if (!window.vgActive) {{
-            window.vgActive = false;
-        }}
+            "error": error,
 
-        incoming.forEach(item => {{
-            window.vgQueue.push(item);
-        }});
+            "last_update": last_update
 
-        function speakNext() {{
-
-            if (!enabled) return;
-
-            if (window.vgActive) return;
-
-            if (window.vgQueue.length === 0) return;
-
-            const item = window.vgQueue.shift();
-
-            window.vgActive = true;
-
-            const utterance =
-                new SpeechSynthesisUtterance(item.message);
-
-            utterance.lang = "en-US";
-
-            utterance.rate = 1.0;
-
-            utterance.pitch = 1.0;
-
-            utterance.volume = 1.0;
-
-            let done = false;
-
-            function finish() {{
-
-                if (done) return;
-
-                done = true;
-
-                window.vgActive = false;
-
-                setTimeout(speakNext, 250);
-            }}
-
-            utterance.onend = finish;
-
-            utterance.onerror = finish;
-
-            synth.speak(utterance);
-
-            setTimeout(() => {{
-
-                if (!done) {{
-                    synth.cancel();
-                    finish();
-                }}
-
-            }}, 12000);
-        }}
-
-        speakNext();
-        </script>
-        """,
-        height=35
-    )
+        }
 
 
 # ============================================================
@@ -740,13 +859,18 @@ st.markdown("## 📷 Live Camera Detection")
 
 ctx = webrtc_streamer(
     key="visionguide-camera",
+
     mode=WebRtcMode.SENDRECV,
+
     video_processor_factory=VisionGuideProcessor,
+
     media_stream_constraints={
         "video": True,
         "audio": False
     },
+
     async_processing=True,
+
     rtc_configuration={
         "iceServers": [
             {
@@ -774,24 +898,34 @@ if ctx.video_processor:
 
         processor = ctx.video_processor
 
-        data = processor.snapshot()
+        data = processor.snapshot(
+            drain_speech=voice_enabled
+        )
 
         detections = data["detections"]
 
         speech_items = data["speech_items"]
 
-        if voice_enabled:
+        # Send each new announcement to the persistent
+        # browser speech engine.
 
-            speech_component(
-                speech_items,
-                enabled=True
-            )
+        if voice_enabled and speech_items:
 
-        else:
+            payload = json.dumps(speech_items)
 
-            speech_component(
-                [],
-                enabled=False
+            st.html(
+                f"""
+                <script>
+                if (window.__vgEnqueueSpeech) {{
+
+                    window.__vgEnqueueSpeech(
+                        {payload}
+                    );
+
+                }}
+                </script>
+                """,
+                unsafe_allow_javascript=True
             )
 
         if data["error"]:
@@ -799,6 +933,8 @@ if ctx.video_processor:
             st.error(
                 f"Detection error: {data['error']}"
             )
+
+        # METRICS
 
         col1, col2, col3 = st.columns(3)
 
@@ -820,23 +956,20 @@ if ctx.video_processor:
 
             inference = data["inference_time"]
 
-            if inference > 0:
+            fps = (
+                1 / inference
+                if inference > 0
+                else 0
+            )
 
-                fps = 1 / inference
-
-                st.metric(
-                    "Inference FPS",
-                    f"{fps:.1f}"
-                )
-
-            else:
-
-                st.metric(
-                    "Inference FPS",
-                    "0.0"
-                )
+            st.metric(
+                "Inference FPS",
+                f"{fps:.1f}"
+            )
 
         st.markdown("---")
+
+        # LATEST ANNOUNCEMENT
 
         st.markdown(
             "### 🔊 Latest announcement"
@@ -854,6 +987,8 @@ if ctx.video_processor:
             """,
             unsafe_allow_html=True
         )
+
+        # DETECTIONS
 
         st.markdown(
             "### 🎯 Detected objects"
@@ -874,11 +1009,17 @@ if ctx.video_processor:
                 st.markdown(
                     f"""
                     <div class="vg-object">
+
                         <b>{name}</b>
+
                         <br>
+
                         Position: {position}
+
                         <br>
+
                         Confidence: {score:.0%}
+
                     </div>
                     """,
                     unsafe_allow_html=True
@@ -895,12 +1036,12 @@ if ctx.video_processor:
 else:
 
     st.info(
-        "Start the camera to begin object detection."
+        "Start the camera to begin detection."
     )
 
 
 # ============================================================
-# TRAINED MODEL CLASSES
+# MODEL CLASSES
 # ============================================================
 
 with st.expander(
@@ -908,7 +1049,7 @@ with st.expander(
 ):
 
     st.caption(
-        "These classes are loaded from weights.pt."
+        "These classes are loaded directly from weights.pt."
     )
 
     columns = st.columns(3)
@@ -931,20 +1072,27 @@ with st.expander(
 st.markdown(
     """
     <br>
+
     <div style="
         text-align:center;
         color:#94a3b8;
         padding:20px;
         border-top:1px solid #334155;
     ">
+
         <b>VisionGuide AI</b>
+
         <br>
+
         Experimental AI-powered object recognition prototype.
+
         <br><br>
+
         This app does not measure object distance
         or guarantee obstacle detection.
         Do not use it as a replacement for
         mobility aids or human assistance.
+
     </div>
     """,
     unsafe_allow_html=True
