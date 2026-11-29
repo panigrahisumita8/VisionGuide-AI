@@ -1,3 +1,4 @@
+
 import json
 import os
 import threading
@@ -6,7 +7,6 @@ import uuid
 from collections import defaultdict, deque
 
 import av
-import cv2
 import streamlit as st
 import streamlit.components.v1 as components
 from streamlit_webrtc import WebRtcMode, webrtc_streamer
@@ -36,23 +36,23 @@ st.html(
     (function() {{
         const measurementId = "{FIREBASE_MEASUREMENT_ID}";
 
-        if (window.parent.__visionGuideAnalyticsLoaded) return;
-        window.parent.__visionGuideAnalyticsLoaded = true;
+        if (window.__visionGuideAnalyticsLoaded) return;
+        window.__visionGuideAnalyticsLoaded = true;
 
         const script = document.createElement("script");
         script.async = true;
         script.src =
             "https://www.googletagmanager.com/gtag/js?id=" + measurementId;
 
-        window.parent.document.head.appendChild(script);
+        document.head.appendChild(script);
 
-        window.parent.dataLayer = window.parent.dataLayer || [];
+        window.dataLayer = window.dataLayer || [];
 
         function gtag() {{
-            window.parent.dataLayer.push(arguments);
+            window.dataLayer.push(arguments);
         }}
 
-        window.parent.gtag = gtag;
+        window.gtag = gtag;
 
         gtag("js", new Date());
         gtag("config", measurementId);
@@ -175,8 +175,20 @@ SILENT_CLASSES = {
     "sink",
     "mouse",
     "pen",
-    "tubelight"
+    "tubelight",
+    "mobile",
+    "mobile phone",
+    "cell phone",
+    "cellphone",
+    "smartphone",
+    "phone"
 }
+
+
+def is_silent_class(class_name):
+    name = class_name.lower().strip()
+    name = name.replace("_", " ").replace("-", " ")
+    return name in SILENT_CLASSES
 
 
 # ============================================================
@@ -216,7 +228,6 @@ voice_enabled = st.sidebar.toggle(
 )
 
 st.sidebar.markdown("---")
-
 st.sidebar.caption("VisionGuide AI")
 st.sidebar.caption("Experimental object detection prototype")
 
@@ -262,19 +273,15 @@ class VisionGuideProcessor:
 
     def __init__(self):
         self.model = model
-
         self.confidence = confidence
 
         self.lock = threading.Lock()
-
         self.latest_frame = None
-
         self.latest_detections = []
 
         self.last_announcement = "Waiting for objects..."
 
-        self.pending_speech = deque(maxlen=60)
-
+        self.pending_speech = deque(maxlen=100)
         self.announcement_times = {}
 
         self.stability = defaultdict(
@@ -282,11 +289,8 @@ class VisionGuideProcessor:
         )
 
         self.error = None
-
         self.last_time = 0
-
         self.running = True
-
         self.total_detections = 0
 
         self.worker = threading.Thread(
@@ -344,22 +348,17 @@ class VisionGuideProcessor:
                 )
 
                 result = results[0]
-
                 detections = []
-
                 current_time = time.time()
+
+                detected_keys = set()
 
                 if result.boxes is not None:
 
                     for box in result.boxes:
 
-                        class_id = int(
-                            box.cls[0].item()
-                        )
-
-                        confidence_score = float(
-                            box.conf[0].item()
-                        )
+                        class_id = int(box.cls[0].item())
+                        confidence_score = float(box.conf[0].item())
 
                         class_name = str(
                             class_names.get(
@@ -373,13 +372,12 @@ class VisionGuideProcessor:
                         )
 
                         center_x = (x1 + x2) / 2
-
                         frame_width = frame.shape[1]
 
                         if center_x < frame_width / 3:
                             position = "left"
 
-                        elif center_x > (frame_width * 2 / 3):
+                        elif center_x > frame_width * 2 / 3:
                             position = "right"
 
                         else:
@@ -399,19 +397,16 @@ class VisionGuideProcessor:
                         }
 
                         detections.append(detection)
-
                         self.total_detections += 1
 
-                        # Ignore selected classes for speech only.
-                        # They remain visible in the detection list.
+                        # Selected objects remain visible,
+                        # but are not announced by voice.
 
-                        if class_name.lower().strip() in SILENT_CLASSES:
+                        if is_silent_class(class_name):
                             continue
 
-                        key = (
-                            class_id,
-                            position
-                        )
+                        key = (class_id, position)
+                        detected_keys.add(key)
 
                         self.stability[key].append(True)
 
@@ -422,17 +417,11 @@ class VisionGuideProcessor:
                         if stable_count < STABILITY_REQUIRED:
                             continue
 
-                        last_spoken = (
-                            self.announcement_times.get(
-                                key,
-                                0
-                            )
+                        last_spoken = self.announcement_times.get(
+                            key, 0
                         )
 
-                        if (
-                            current_time - last_spoken
-                            >= VOICE_COOLDOWN
-                        ):
+                        if current_time - last_spoken >= VOICE_COOLDOWN:
 
                             message = (
                                 f"{class_name} detected "
@@ -444,20 +433,26 @@ class VisionGuideProcessor:
                                 "message": message
                             }
 
-                            self.pending_speech.append(
-                                speech_item
-                            )
+                            with self.lock:
 
-                            self.last_announcement = message
+                                if len(self.pending_speech) < 100:
+                                    self.pending_speech.append(
+                                        speech_item
+                                    )
 
-                            self.announcement_times[key] = (
-                                current_time
-                            )
+                                self.last_announcement = message
+
+                            self.announcement_times[key] = current_time
+
+                # Reset stability when an object disappears.
+                for key in list(self.stability.keys()):
+
+                    if key not in detected_keys:
+                        self.stability[key].append(False)
 
                 with self.lock:
 
                     self.latest_detections = detections
-
                     self.last_time = current_time
 
                 self.error = None
@@ -465,33 +460,25 @@ class VisionGuideProcessor:
             except Exception as error:
 
                 self.error = str(error)
-
                 time.sleep(0.5)
 
     # --------------------------------------------------------
-    # SNAPSHOT
+    # SNAPSHOT AND SPEECH QUEUE
     # --------------------------------------------------------
 
     def snapshot(self):
 
         with self.lock:
 
-            detections = list(
-                self.latest_detections
-            )
+            detections = list(self.latest_detections)
+            announcement = self.last_announcement
 
-            announcement = (
-                self.last_announcement
-            )
-
-            speech_items = list(
-                self.pending_speech
-            )
+            # Deliver each queued announcement only once.
+            speech_items = list(self.pending_speech)
+            self.pending_speech.clear()
 
             count = len(detections)
-
             last_time = self.last_time
-
             error = self.error
 
         return {
@@ -515,111 +502,85 @@ def speak_in_browser(items):
 
     payload = json.dumps(items)
 
-    components.html(
+    st.html(
         f"""
         <script>
+        (function() {{
 
-        const items = {payload};
-
-        if (!window.visionGuideQueue) {{
-            window.visionGuideQueue = [];
-        }}
-
-        if (!window.visionGuideQueuedIds) {{
-            window.visionGuideQueuedIds = new Set();
-        }}
-
-        if (!window.visionGuideSpokenIds) {{
-            window.visionGuideSpokenIds = new Set();
-        }}
-
-        items.forEach(item => {{
-
-            if (
-                !window.visionGuideQueuedIds.has(item.id) &&
-                !window.visionGuideSpokenIds.has(item.id)
-            ) {{
-
-                window.visionGuideQueue.push(item);
-
-                window.visionGuideQueuedIds.add(item.id);
-
+            if (!window.__vgSpeechQueue) {{
+                window.__vgSpeechQueue = [];
             }}
 
-        }});
+            if (!window.__vgSpeechQueuedIds) {{
+                window.__vgSpeechQueuedIds = new Set();
+            }}
 
-        function processVisionGuideQueue() {{
+            if (!window.__vgSpeechActive) {{
+                window.__vgSpeechActive = false;
+            }}
 
-            if (window.visionGuideActive) return;
+            const incoming = {payload};
 
-            if (window.visionGuideQueue.length === 0) return;
+            incoming.forEach(item => {{
 
-            if (!window.speechSynthesis) return;
+                if (!window.__vgSpeechQueuedIds.has(item.id)) {{
 
-            const item = window.visionGuideQueue.shift();
-
-            window.visionGuideActive = true;
-
-            const utterance = new SpeechSynthesisUtterance(
-                item.message
-            );
-
-            utterance.rate = 1.0;
-
-            utterance.pitch = 1.0;
-
-            utterance.volume = 1.0;
-
-            let finished = false;
-
-            function finish() {{
-
-                if (finished) return;
-
-                finished = true;
-
-                window.visionGuideActive = false;
-
-                window.visionGuideQueuedIds.delete(item.id);
-
-                window.visionGuideSpokenIds.add(item.id);
-
-                if (window.visionGuideSpokenIds.size > 300) {{
-
-                    const first = window.visionGuideSpokenIds
-                        .values().next().value;
-
-                    window.visionGuideSpokenIds.delete(first);
+                    window.__vgSpeechQueue.push(item);
+                    window.__vgSpeechQueuedIds.add(item.id);
 
                 }}
 
-                setTimeout(
-                    processVisionGuideQueue,
-                    300
+            }});
+
+            function processQueue() {{
+
+                if (window.__vgSpeechActive) return;
+
+                if (!window.speechSynthesis) return;
+
+                if (window.__vgSpeechQueue.length === 0) return;
+
+                const item = window.__vgSpeechQueue.shift();
+
+                window.__vgSpeechActive = true;
+
+                const utterance = new SpeechSynthesisUtterance(
+                    item.message
                 );
 
+                utterance.rate = 1.0;
+                utterance.pitch = 1.0;
+                utterance.volume = 1.0;
+
+                let finished = false;
+
+                function finish() {{
+
+                    if (finished) return;
+
+                    finished = true;
+
+                    window.__vgSpeechActive = false;
+                    window.__vgSpeechQueuedIds.delete(item.id);
+
+                    setTimeout(processQueue, 300);
+                }}
+
+                utterance.onend = finish;
+                utterance.onerror = finish;
+
+                window.speechSynthesis.speak(utterance);
+
+                // Safety timeout if the browser speech engine stalls.
+                setTimeout(finish, 15000);
             }}
 
-            utterance.onend = finish;
+            processQueue();
 
-            utterance.onerror = finish;
-
-            window.speechSynthesis.speak(
-                utterance
-            );
-
-            setTimeout(
-                finish,
-                20000
-            );
-
-        }}
-
-        processVisionGuideQueue();
-
+        }})();
         </script>
         """,
-        height=0
+        unsafe_allow_javascript=True
     )
 
 
@@ -664,56 +625,43 @@ if ctx.video_processor:
     def live_dashboard():
 
         processor = ctx.video_processor
-
         data = processor.snapshot()
 
         detections = data["detections"]
-
         announcement = data["announcement"]
-
         speech_items = data["pending_speech"]
 
         if voice_enabled:
             speak_in_browser(speech_items)
 
         if data["error"]:
+            st.error(f"Detection error: {data['error']}")
 
-            st.error(
-                f"Detection error: {data['error']}"
-            )
-
-        # ----------------------------------------------------
         # METRICS
-        # ----------------------------------------------------
 
         col1, col2, col3 = st.columns(3)
 
         with col1:
-
             st.metric(
                 "Objects detected",
                 data["count"]
             )
 
         with col2:
-
             st.metric(
                 "Model classes",
                 len(class_names)
             )
 
         with col3:
-
             st.metric(
-                "Voice announcements",
+                "Queued announcements",
                 len(speech_items)
             )
 
         st.markdown("---")
 
-        # ----------------------------------------------------
-        # LAST ANNOUNCEMENT
-        # ----------------------------------------------------
+        # LATEST ANNOUNCEMENT
 
         st.markdown("### 🔊 Latest announcement")
 
@@ -726,9 +674,7 @@ if ctx.video_processor:
             unsafe_allow_html=True
         )
 
-        # ----------------------------------------------------
         # DETECTED OBJECTS
-        # ----------------------------------------------------
 
         st.markdown("### 🎯 Detected objects")
 
@@ -737,9 +683,7 @@ if ctx.video_processor:
             for detection in detections:
 
                 name = detection["name"]
-
                 position = detection["position"]
-
                 score = detection["confidence"]
 
                 st.markdown(
